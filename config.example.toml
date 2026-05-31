@@ -1,0 +1,44 @@
+# config.example.toml — copy to config.toml and edit.
+# Run:  python3 civic_mirror.py --config config.toml discover   (first, once)
+# then: python3 civic_mirror.py --config config.toml sync
+
+# --- required ---------------------------------------------------------------
+portal       = "brooklinema"            # CivicClerk subdomain -> brooklinema.api.civicclerk.com
+archive_root = "/srv/civic-mirror/brookline"   # where the mirror tree is written
+
+# --- optional: API shape ----------------------------------------------------
+# api_base = "https://brooklinema.api.civicclerk.com"   # override if non-standard host
+download_param_plaintext = "false"      # "false" = original binary; "true" = extracted text
+expand_files = true                     # ask the API to embed each event's files ($expand)
+page_size    = 100                      # OData $top per page
+# max_pages  = 0                        # 0 = all; set small for a test run
+
+# --- optional: politeness / networking -------------------------------------
+min_request_interval = 1.0              # seconds between requests
+jitter               = 0.4              # added random 0..jitter seconds
+timeout              = 60.0
+max_retries          = 5
+backoff_base         = 2.0
+user_agent = "civic-mirror/1.0 (+https://your-org.example/about; public-records bot; contact you@example.org)"
+
+# Proxies are rotated round-robin per request. Use when the source rate-limits you.
+# Also settable on the CLI: --proxy http://a:8080 --proxy http://b:8080
+# proxies = ["http://user:pass@proxy-a:8080", "http://user:pass@proxy-b:8080"]
+
+# --- optional: field map ----------------------------------------------------
+# The CivicClerk public API is undocumented and field names vary between tenants.
+# Run `discover` first; if it can't find events/files/categories, copy the keys it
+# prints into the lists below (first present key wins). Most tenants need no changes.
+#
+# [field_map]
+# event_id      = ["id", "eventId"]
+# event_name    = ["eventName", "name", "title"]
+# event_date    = ["startDateTime", "eventDate", "startDate", "date"]
+# category_id   = ["categoryId", "eventCategoryId"]
+# category_name = ["categoryName", "category"]
+# event_files   = ["publishedFiles", "files", "eventFiles", "documents"]
+# file_id       = ["fileId", "id"]
+# file_name     = ["name", "fileName", "title"]
+# file_type     = ["type", "fileType", "categoryName"]
+# file_size     = ["fileSize", "size", "length", "contentLength"]
+# file_modified = ["lastModified", "modifiedDate", "publishDate"]

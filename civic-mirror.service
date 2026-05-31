@@ -1,0 +1,27 @@
+[Unit]
+Description=CivicClerk public-portal mirror (download-only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Run as an unprivileged user that owns archive_root.
+User=civicmirror
+Group=civicmirror
+WorkingDirectory=/opt/civic-mirror
+ExecStart=/usr/bin/python3 /opt/civic-mirror/civic_mirror.py --config /etc/civic-mirror/config.toml sync
+
+# The script self-locks, but Type=oneshot + a single timer means no overlap anyway.
+TimeoutStartSec=6h
+Nice=10
+IOSchedulingClass=idle
+
+# Light hardening.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/srv/civic-mirror
+
+[Install]
+WantedBy=multi-user.target

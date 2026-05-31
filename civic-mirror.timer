@@ -1,0 +1,12 @@
+[Unit]
+Description=Run the CivicClerk mirror on a schedule
+
+[Timer]
+# Daily. For hourly instead, use: OnCalendar=hourly
+OnCalendar=*-*-* 03:30:00
+# Spread load / avoid hammering the source at an exact second.
+RandomizedDelaySec=900
+Persistent=true
+
+[Install]
+WantedBy=timers.target

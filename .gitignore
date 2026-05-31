@@ -1,0 +1,5 @@
+# Claude Code local state (credentials, history, sessions)
+.claude/
+
+# Local config (copied from config.example.toml)
+config.toml
