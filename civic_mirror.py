@@ -50,8 +50,10 @@ import random
 import re
 import sqlite3
 import sys
+import threading
 import time
 import unicodedata
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait as futures_wait
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Optional
 
@@ -90,6 +92,9 @@ DEFAULT_FIELD_MAP: dict[str, list[str]] = {
     "event_files": ["publishedFiles", "files", "eventFiles", "documents"],
     "file_id": ["fileId", "id"],
     "file_name": ["name", "fileName", "title"],
+    # Authoritative stored-object URL (e.g. "stream/<TENANT>/<uuid>.pdf"); carries
+    # the real extension, unlike the human file *name* which is a meeting title.
+    "file_url": ["url", "streamUrl", "downloadUrl", "href"],
     "file_type": ["type", "fileType", "categoryName", "templateName"],
     "file_size": ["fileSize", "size", "length", "contentLength"],
     "file_modified": ["lastModified", "modifiedDate", "publishDate", "dateModified"],
@@ -102,11 +107,12 @@ class Config:
     archive_root: Path
     api_base: str = ""                # derived if empty
     download_param_plaintext: str = "false"
-    expand_files: bool = True         # try ?$expand=<event_files> when listing events
+    expand_files: bool = False        # CivicClerk inlines publishedFiles already; $expand 400s
     page_size: int = 100              # OData $top per page
     max_pages: int = 0                # 0 = unlimited
+    workers: int = 1                  # parallel file downloads (1 = sequential). Pair with a rotating proxy.
     # Politeness / networking
-    min_request_interval: float = 1.0  # seconds between requests (plus jitter)
+    min_request_interval: float = 2.5  # seconds between requests (plus jitter), PER worker; CivicClerk 429s near ~1/s
     jitter: float = 0.4
     timeout: float = 60.0
     max_retries: int = 5
@@ -170,7 +176,8 @@ def load_config(path: Optional[str], overrides: dict[str, Any]) -> Config:
         expand_files=bool(pick("expand_files", True)),
         page_size=int(pick("page_size", 100)),
         max_pages=int(pick("max_pages", 0)),
-        min_request_interval=float(pick("min_request_interval", 1.0)),
+        workers=max(1, int(pick("workers", 1))),
+        min_request_interval=float(pick("min_request_interval", 2.5)),
         jitter=float(pick("jitter", 0.4)),
         timeout=float(pick("timeout", 60.0)),
         max_retries=int(pick("max_retries", 5)),
@@ -245,13 +252,38 @@ def date_prefix(raw: Any) -> str:
     return m.group(0) if m else "0000-00-00"
 
 
+# Extensions we'll trust when parsed from a name or URL path. A meeting title like
+# "Agenda 5-18.2026" would otherwise yield ".2026"; only real document types count.
+KNOWN_EXTENSIONS = frozenset({
+    ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
+    ".txt", ".rtf", ".csv", ".html", ".htm", ".xml", ".json",
+    ".jpg", ".jpeg", ".png", ".gif", ".tif", ".tiff", ".bmp", ".zip",
+})
+
+
+def _ext_from_path(value: Optional[str]) -> str:
+    """Known extension parsed from a filename/URL path, else "" (query/fragment stripped)."""
+    if not value:
+        return ""
+    path = value.split("?", 1)[0].split("#", 1)[0]
+    suffix = Path(path).suffix.lower()
+    return suffix if suffix in KNOWN_EXTENSIONS else ""
+
+
 def detect_extension(file_name: Optional[str], content_type: Optional[str],
-                     head: bytes) -> str:
-    """Light parsing: figure out a sensible extension."""
-    if file_name:
-        suffix = Path(file_name).suffix.lower()
-        if 1 < len(suffix) <= 6 and re.fullmatch(r"\.[a-z0-9]+", suffix):
-            return suffix
+                     head: bytes, file_url: Optional[str] = None) -> str:
+    """Figure out a sensible extension, most-reliable source first.
+
+    The vendor's stored-object URL (e.g. "stream/<TENANT>/<uuid>.pdf") is
+    authoritative. The human file *name* is a meeting title that often ends in a
+    date like "5-18.2026", so it's only trusted as a last resort and only when its
+    suffix is a real document extension.
+    """
+    # 1. The stored object's URL path — the most trustworthy source.
+    ext = _ext_from_path(file_url)
+    if ext:
+        return ext
+    # 2. The download response's Content-Type.
     ct = (content_type or "").split(";")[0].strip().lower()
     ct_map = {
         "application/pdf": ".pdf",
@@ -266,10 +298,15 @@ def detect_extension(file_name: Optional[str], content_type: Optional[str],
     }
     if ct in ct_map:
         return ct_map[ct]
+    # 3. Magic bytes.
     if head[:5] == b"%PDF-":
         return ".pdf"
     if head[:4] == b"PK\x03\x04":
-        return ".zip"  # also docx/xlsx containers; file_name usually disambiguates
+        return ".zip"  # also docx/xlsx containers; URL/name usually disambiguates
+    # 4. Last resort: a *known* extension embedded in the human file name.
+    ext = _ext_from_path(file_name)
+    if ext:
+        return ext
     return ".bin"
 
 
@@ -284,26 +321,33 @@ class Fetcher:
         self.session.headers.update({"User-Agent": cfg.user_agent,
                                      "Accept": "application/json"})
         self._proxy_idx = 0
-        self._last_request = 0.0
+        self._proxy_lock = threading.Lock()
+        # Throttle is per-worker: each thread spaces out ITS OWN requests by
+        # min_request_interval. With N workers (and a rotating proxy) that allows up
+        # to N requests in flight, each exiting a different IP. requests.Session is
+        # safe to share across threads (urllib3 pools the connections).
+        self._local = threading.local()
 
     def _proxies(self) -> Optional[dict]:
         if not self.cfg.proxies:
             return None
-        proxy = self.cfg.proxies[self._proxy_idx % len(self.cfg.proxies)]
-        self._proxy_idx += 1
+        with self._proxy_lock:
+            proxy = self.cfg.proxies[self._proxy_idx % len(self.cfg.proxies)]
+            self._proxy_idx += 1
         return {"http": proxy, "https": proxy}
 
     def _throttle(self) -> None:
         wait = self.cfg.min_request_interval + random.uniform(0, self.cfg.jitter)
-        elapsed = time.monotonic() - self._last_request
+        last = getattr(self._local, "last_request", 0.0)
+        elapsed = time.monotonic() - last
         if elapsed < wait:
             time.sleep(wait - elapsed)
-        self._last_request = time.monotonic()
+        self._local.last_request = time.monotonic()
 
     def request(self, method: str, url: str, *, stream: bool = False,
                 accept: str = "application/json") -> requests.Response:
         """A single request with throttle + retry/backoff. Caller handles the body."""
-        last_exc: Optional[Exception] = None
+        last_reason: Optional[str] = None
         for attempt in range(1, self.cfg.max_retries + 1):
             self._throttle()
             try:
@@ -312,11 +356,12 @@ class Fetcher:
                     proxies=self._proxies(), headers={"Accept": accept},
                 )
             except requests.RequestException as exc:
-                last_exc = exc
+                last_reason = f"{type(exc).__name__}: {exc}"
                 self._sleep_backoff(attempt)
                 continue
 
             if resp.status_code in (429, 500, 502, 503, 504):
+                last_reason = f"HTTP {resp.status_code}"  # e.g. 429 rate-limit (transient)
                 retry_after = resp.headers.get("Retry-After")
                 if resp.status_code == 429 and retry_after and retry_after.isdigit():
                     time.sleep(min(int(retry_after), 120))
@@ -328,7 +373,7 @@ class Fetcher:
             return resp
 
         raise RuntimeError(f"{method} {url} failed after {self.cfg.max_retries} "
-                           f"attempts: {last_exc}")
+                           f"attempts ({last_reason})")
 
     def _sleep_backoff(self, attempt: int) -> None:
         delay = (self.cfg.backoff_base ** (attempt - 1)) + random.uniform(0, 1)
@@ -352,6 +397,15 @@ class CivicClerkClient:
 
     # -- events listing (paged OData) -------------------------------------- #
     def iter_events(self) -> Iterator[dict]:
+        """Page the full event listing via $skip.
+
+        We deliberately do NOT follow CivicClerk's @odata.nextLink: its cursor is
+        doubly broken — it decrements $top by each page's row count (truncating the
+        listing to the originally-requested $top), and after the oldest event it wraps
+        back to the top instead of ending, so a run re-scans forever. Plain $skip is
+        deterministic: the server caps a page at its own max, we advance by the rows
+        actually returned, and it cleanly returns an empty page once past the last event.
+        """
         base = self.cfg.base.rstrip("/")
         expand = ""
         if self.cfg.expand_files:
@@ -359,31 +413,24 @@ class CivicClerkClient:
             expand = f"&$expand={self.fm['event_files'][0]}"
         page = 0
         skip = 0
-        next_url = (f"{base}/v1/Events?$orderby={self.fm['event_date'][0]}"
-                    f"%20desc&$top={self.cfg.page_size}&$skip={skip}{expand}")
         seen_any = False
-        while next_url:
-            data = self.f.get_json(next_url)
+        while True:
+            url = (f"{base}/v1/Events?$orderby={self.fm['event_date'][0]}"
+                   f"%20desc&$top={self.cfg.page_size}&$skip={skip}{expand}")
+            data = self.f.get_json(url)
             items = data.get("value") if isinstance(data, dict) else data
             if items is None and isinstance(data, list):
                 items = data
             items = items or []
+            if not items:
+                break  # past the last event -> clean end
             for item in items:
                 seen_any = True
                 yield item
+            skip += len(items)  # advance by rows actually returned (server may cap a page)
             page += 1
             if self.cfg.max_pages and page >= self.cfg.max_pages:
                 break
-            # Prefer OData nextLink; otherwise page manually until short page.
-            next_link = data.get("@odata.nextLink") if isinstance(data, dict) else None
-            if next_link:
-                next_url = next_link
-            elif len(items) >= self.cfg.page_size:
-                skip += self.cfg.page_size
-                next_url = (f"{base}/v1/Events?$orderby={self.fm['event_date'][0]}"
-                            f"%20desc&$top={self.cfg.page_size}&$skip={skip}{expand}")
-            else:
-                next_url = None
         if not seen_any:
             raise RuntimeError(
                 "No events returned. The /v1/Events endpoint or field names may differ "
@@ -417,6 +464,7 @@ class CivicClerkClient:
                 "file_id": coerce_id(first_present(fr, self.fm["file_id"])),
                 "file_name": coerce_name(first_present(fr, self.fm["file_name"])),
                 "file_type": coerce_name(first_present(fr, self.fm["file_type"])) or "file",
+                "file_url": first_present(fr, self.fm["file_url"]),
                 "size": first_present(fr, self.fm["file_size"]),
                 "modified": first_present(fr, self.fm["file_modified"]),
                 "_raw": fr,
@@ -454,6 +502,17 @@ CREATE TABLE IF NOT EXISTS file_meta (
     vendor_modified TEXT,
     last_checked   TEXT
 );
+-- Files the server has metadata for but no bytes behind (HTTP 200, 0-byte body).
+-- Recorded so we stop re-requesting them every run. Keyed like file_meta so a vendor
+-- re-upload (changed size/modified) re-triggers a download; --recheck ignores this.
+CREATE TABLE IF NOT EXISTS file_unavailable (
+    file_id        INTEGER PRIMARY KEY,
+    reason         TEXT,
+    vendor_size    INTEGER,
+    vendor_modified TEXT,
+    first_seen     TEXT,
+    last_checked   TEXT
+);
 CREATE TABLE IF NOT EXISTS runs (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     started_at   TEXT,
@@ -471,64 +530,116 @@ CREATE TABLE IF NOT EXISTS runs (
 
 class State:
     def __init__(self, db_path: Path):
-        self.db = sqlite3.connect(db_path)
+        # check_same_thread=False + a process-wide lock lets worker threads share one
+        # connection; WAL improves read/write concurrency. Every method below holds
+        # self._lock, so all access is serialized (DB ops are tiny vs. the downloads).
+        self.db = sqlite3.connect(db_path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(SCHEMA)
         self.db.commit()
+        self._lock = threading.RLock()
 
     def have_file_id(self, file_id: int) -> bool:
-        cur = self.db.execute("SELECT 1 FROM files WHERE file_id=? LIMIT 1", (file_id,))
-        return cur.fetchone() is not None
+        with self._lock:
+            cur = self.db.execute("SELECT 1 FROM files WHERE file_id=? LIMIT 1", (file_id,))
+            return cur.fetchone() is not None
 
     def have_version(self, file_id: int, sha256: str) -> bool:
-        cur = self.db.execute(
-            "SELECT 1 FROM files WHERE file_id=? AND sha256=?", (file_id, sha256))
-        return cur.fetchone() is not None
+        with self._lock:
+            cur = self.db.execute(
+                "SELECT 1 FROM files WHERE file_id=? AND sha256=?", (file_id, sha256))
+            return cur.fetchone() is not None
 
     def vendor_meta(self, file_id: int) -> Optional[sqlite3.Row]:
-        cur = self.db.execute("SELECT * FROM file_meta WHERE file_id=?", (file_id,))
-        return cur.fetchone()
+        with self._lock:
+            cur = self.db.execute("SELECT * FROM file_meta WHERE file_id=?", (file_id,))
+            return cur.fetchone()
+
+    def unavailable_meta(self, file_id: int) -> Optional[sqlite3.Row]:
+        with self._lock:
+            cur = self.db.execute("SELECT * FROM file_unavailable WHERE file_id=?", (file_id,))
+            return cur.fetchone()
+
+    def mark_unavailable(self, file_id: int, reason: str, size, modified) -> None:
+        now = now_iso()
+        with self._lock:
+            self.db.execute(
+                "INSERT INTO file_unavailable(file_id,reason,vendor_size,vendor_modified,"
+                "first_seen,last_checked) VALUES(?,?,?,?,?,?) "
+                "ON CONFLICT(file_id) DO UPDATE SET reason=excluded.reason, "
+                "vendor_size=excluded.vendor_size, vendor_modified=excluded.vendor_modified, "
+                "last_checked=excluded.last_checked",
+                (file_id, reason, size, str(modified) if modified is not None else None, now, now))
+            self.db.commit()
 
     def upsert_vendor_meta(self, file_id: int, size, modified) -> None:
-        self.db.execute(
-            "INSERT INTO file_meta(file_id,vendor_size,vendor_modified,last_checked) "
-            "VALUES(?,?,?,?) ON CONFLICT(file_id) DO UPDATE SET "
-            "vendor_size=excluded.vendor_size, vendor_modified=excluded.vendor_modified, "
-            "last_checked=excluded.last_checked",
-            (file_id, size, str(modified) if modified is not None else None, now_iso()))
-        self.db.commit()
+        with self._lock:
+            self.db.execute(
+                "INSERT INTO file_meta(file_id,vendor_size,vendor_modified,last_checked) "
+                "VALUES(?,?,?,?) ON CONFLICT(file_id) DO UPDATE SET "
+                "vendor_size=excluded.vendor_size, vendor_modified=excluded.vendor_modified, "
+                "last_checked=excluded.last_checked",
+                (file_id, size, str(modified) if modified is not None else None, now_iso()))
+            self.db.commit()
 
     def record_version(self, **kw) -> None:
-        self.db.execute(
-            "INSERT INTO files(file_id,sha256,category_id,category_slug,event_id,"
-            "stored_path,bytes,content_type,source_url,first_seen,last_seen) "
-            "VALUES(:file_id,:sha256,:category_id,:category_slug,:event_id,"
-            ":stored_path,:bytes,:content_type,:source_url,:first_seen,:last_seen) "
-            "ON CONFLICT(file_id,sha256) DO UPDATE SET last_seen=excluded.last_seen",
-            kw)
-        self.db.commit()
+        with self._lock:
+            self.db.execute(
+                "INSERT INTO files(file_id,sha256,category_id,category_slug,event_id,"
+                "stored_path,bytes,content_type,source_url,first_seen,last_seen) "
+                "VALUES(:file_id,:sha256,:category_id,:category_slug,:event_id,"
+                ":stored_path,:bytes,:content_type,:source_url,:first_seen,:last_seen) "
+                "ON CONFLICT(file_id,sha256) DO UPDATE SET last_seen=excluded.last_seen",
+                kw)
+            self.db.commit()
 
     def touch_seen(self, file_id: int, sha256: str) -> None:
-        self.db.execute("UPDATE files SET last_seen=? WHERE file_id=? AND sha256=?",
-                        (now_iso(), file_id, sha256))
-        self.db.commit()
+        with self._lock:
+            self.db.execute("UPDATE files SET last_seen=? WHERE file_id=? AND sha256=?",
+                            (now_iso(), file_id, sha256))
+            self.db.commit()
 
     def start_run(self) -> int:
-        cur = self.db.execute("INSERT INTO runs(started_at,status) VALUES(?, 'running')",
-                              (now_iso(),))
-        self.db.commit()
-        return cur.lastrowid
+        with self._lock:
+            cur = self.db.execute("INSERT INTO runs(started_at,status) VALUES(?, 'running')",
+                                  (now_iso(),))
+            self.db.commit()
+            return cur.lastrowid
 
-    def finish_run(self, run_id: int, stats: dict, status: str) -> None:
-        self.db.execute(
-            "UPDATE runs SET finished_at=?, events_seen=?, files_seen=?, downloaded=?, "
-            "new_versions=?, skipped=?, failed=?, status=? WHERE id=?",
-            (now_iso(), stats["events_seen"], stats["files_seen"], stats["downloaded"],
-             stats["new_versions"], stats["skipped"], stats["failed"], status, run_id))
-        self.db.commit()
+    def finish_run(self, run_id: int, stats, status: str) -> None:
+        with self._lock:
+            self.db.execute(
+                "UPDATE runs SET finished_at=?, events_seen=?, files_seen=?, downloaded=?, "
+                "new_versions=?, skipped=?, failed=?, status=? WHERE id=?",
+                (now_iso(), stats["events_seen"], stats["files_seen"], stats["downloaded"],
+                 stats["new_versions"], stats["skipped"], stats["failed"], status, run_id))
+            self.db.commit()
 
     def close(self) -> None:
-        self.db.close()
+        with self._lock:
+            self.db.close()
+
+
+class Stats:
+    """Thread-safe run counters (workers increment these concurrently)."""
+    _KEYS = ("events_seen", "files_seen", "downloaded", "new_versions", "skipped", "empty", "failed")
+
+    def __init__(self):
+        self._d = {k: 0 for k in self._KEYS}
+        self._lock = threading.Lock()
+
+    def incr(self, key: str, n: int = 1) -> None:
+        with self._lock:
+            self._d[key] += n
+
+    def __getitem__(self, key: str) -> int:      # lets finish_run read stats["..."]
+        with self._lock:
+            return self._d[key]
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return dict(self._d)
 
 
 # --------------------------------------------------------------------------- #
@@ -567,7 +678,12 @@ class SingleInstanceLock:
 # --------------------------------------------------------------------------- #
 
 class IncompleteDownload(Exception):
-    pass
+    """Body shorter than Content-Length — transient (truncated mid-stream); retry next run."""
+
+
+class EmptyDownload(IncompleteDownload):
+    """Server returned HTTP 200 with a 0-byte body — the file has no content behind it.
+    Effectively permanent (the fileId exists in metadata but the vendor has no bytes)."""
 
 
 def download_verified(fetcher: Fetcher, url: str, dest_dir: Path,
@@ -580,7 +696,7 @@ def download_verified(fetcher: Fetcher, url: str, dest_dir: Path,
     Returns: {tmp_path, sha256, bytes, content_type, head}
     """
     dest_dir.mkdir(parents=True, exist_ok=True)
-    tmp = dest_dir / f".part-{os.getpid()}-{random.randint(0, 1_000_000)}"
+    tmp = dest_dir / f".part-{os.getpid()}-{threading.get_ident()}-{random.randint(0, 1_000_000)}"
     resp = fetcher.request("GET", url, stream=True, accept="*/*")
     try:
         resp.raise_for_status()
@@ -605,7 +721,7 @@ def download_verified(fetcher: Fetcher, url: str, dest_dir: Path,
     # Completeness checks -> detect partial/truncated downloads.
     if total == 0:
         tmp.unlink(missing_ok=True)
-        raise IncompleteDownload(f"empty body from {url}")
+        raise EmptyDownload(f"empty body from {url}")
     if expected is not None and total != expected:
         tmp.unlink(missing_ok=True)
         raise IncompleteDownload(
@@ -676,38 +792,63 @@ def cmd_discover(cfg: Config, args) -> int:
     return 0
 
 
+def event_dest_dir(cfg: Config, ev: dict) -> Path:
+    """The on-disk folder for an event: categories/<cat-slug>-<id>/<date>__<slug>__evt<id>."""
+    cat_slug = slugify(ev["category_name"])
+    cat_id = ev["category_id"]
+    # Human-readable folder: "select-board-12" (slug + id for stability)
+    cat_dir_name = f"{cat_slug}-{cat_id}" if cat_id is not None else cat_slug
+    event_dir_name = (f"{ev['event_date']}__{slugify(ev['event_name'])}"
+                      f"__evt{ev['event_id']}")
+    return cfg.archive_root / "categories" / cat_dir_name / event_dir_name
+
+
+def handle_one_file(cfg, client, state, stats, fmeta, ev, dest_dir) -> None:
+    """One file's full lifecycle, never raising — load-bearing so a worker/run can't abort."""
+    stats.incr("files_seen")
+    fid = fmeta["file_id"]
+    if fid is None:
+        stats.incr("skipped")
+        return
+    try:
+        self_handle_file(cfg, client, state, stats, fmeta, ev, dest_dir,
+                         ev["category_id"], slugify(ev["category_name"]))
+    except Exception as exc:  # one file must not abort the run
+        stats.incr("failed")
+        print(f"[FAIL] file {fid}: {exc}", file=sys.stderr)
+
+
 def cmd_sync(cfg: Config, args) -> int:
     fetcher = Fetcher(cfg)
     client = CivicClerkClient(cfg, fetcher)
     state = State(cfg.db_path)
-    stats = dict(events_seen=0, files_seen=0, downloaded=0,
-                 new_versions=0, skipped=0, failed=0)
+    stats = Stats()
     run_id = state.start_run()
     status = "ok"
+    workers = max(1, cfg.workers)
     try:
-        for raw in client.iter_events():
-            ev = client.event_view(raw)
-            stats["events_seen"] += 1
-            cat_slug = slugify(ev["category_name"])
-            cat_id = ev["category_id"]
-            # Human-readable folder: "select-board-12" (slug + id for stability)
-            cat_dir_name = f"{cat_slug}-{cat_id}" if cat_id is not None else cat_slug
-            event_dir_name = (f"{ev['event_date']}__{slugify(ev['event_name'])}"
-                              f"__evt{ev['event_id']}")
-            dest_dir = (cfg.archive_root / "categories" / cat_dir_name / event_dir_name)
-
-            for fmeta in ev["files"]:
-                stats["files_seen"] += 1
-                fid = fmeta["file_id"]
-                if fid is None:
-                    stats["skipped"] += 1
-                    continue
-                try:
-                    self_handle_file(cfg, client, state, stats, fmeta, ev,
-                                     dest_dir, cat_id, cat_slug)
-                except Exception as exc:  # one file must not abort the run
-                    stats["failed"] += 1
-                    print(f"[FAIL] file {fid}: {exc}", file=sys.stderr)
+        if workers == 1:
+            for raw in client.iter_events():
+                ev = client.event_view(raw)
+                stats.incr("events_seen")
+                dest_dir = event_dest_dir(cfg, ev)
+                for fmeta in ev["files"]:
+                    handle_one_file(cfg, client, state, stats, fmeta, ev, dest_dir)
+        else:
+            # Parallel: stream events on the main thread, fan file downloads out to a
+            # pool. Bound the in-flight futures so we don't buffer the whole archive.
+            pending: set = set()
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for raw in client.iter_events():
+                    ev = client.event_view(raw)
+                    stats.incr("events_seen")
+                    dest_dir = event_dest_dir(cfg, ev)
+                    for fmeta in ev["files"]:
+                        pending.add(pool.submit(handle_one_file, cfg, client, state,
+                                                stats, fmeta, ev, dest_dir))
+                    if len(pending) >= workers * 8:
+                        done, pending = futures_wait(pending, return_when=FIRST_COMPLETED)
+                futures_wait(pending)  # drain the tail
     except KeyboardInterrupt:
         status = "interrupted"
     except Exception as exc:
@@ -717,7 +858,7 @@ def cmd_sync(cfg: Config, args) -> int:
         state.finish_run(run_id, stats, status)
         state.close()
 
-    print(json.dumps({"run": run_id, "status": status, **stats}, indent=2))
+    print(json.dumps({"run": run_id, "status": status, **stats.snapshot()}, indent=2))
     return 0 if status == "ok" else 1
 
 
@@ -728,25 +869,40 @@ def self_handle_file(cfg, client, state, stats, fmeta, ev, dest_dir,
     size = fmeta.get("size")
     modified = fmeta.get("modified")
 
-    # --- idempotency / change detection (avoid needless re-downloads) ----- #
-    if not cfg.recheck and state.have_file_id(fid):
-        prev = state.vendor_meta(fid)
-        unchanged = (
+    def vendor_unchanged(prev) -> bool:
+        return (
             prev is not None
             and (size is None or prev["vendor_size"] == size)
             and (modified is None or prev["vendor_modified"] == (str(modified)
                                                                  if modified else None))
         )
-        if unchanged:
-            stats["skipped"] += 1
-            return  # nothing to do; polite (no request issued)
+
+    # --- idempotency / change detection (avoid needless re-downloads) ----- #
+    if not cfg.recheck:
+        if state.have_file_id(fid) and vendor_unchanged(state.vendor_meta(fid)):
+            stats.incr("skipped")
+            return  # already mirrored, vendor unchanged; polite (no request issued)
+        # Known zero-byte file (server has no bytes behind this id): don't re-request
+        # it every run. A vendor re-upload changes size/modified and re-triggers below.
+        if vendor_unchanged(state.unavailable_meta(fid)):
+            stats.incr("skipped")
+            return
 
     # --- download + verify completeness ----------------------------------- #
     url = client.download_url(fid)
-    result = download_verified(fetcher=client.f, url=url, dest_dir=dest_dir,
-                               file_name_hint=fmeta.get("file_name"))
+    try:
+        result = download_verified(fetcher=client.f, url=url, dest_dir=dest_dir,
+                                   file_name_hint=fmeta.get("file_name"))
+    except EmptyDownload:
+        # 200 OK but 0 bytes: record it so future runs skip it instead of failing.
+        newly = state.unavailable_meta(fid) is None
+        state.mark_unavailable(fid, "empty body (0 bytes from server)", size, modified)
+        stats.incr("empty")
+        if newly:
+            print(f"[EMPTY] file {fid}: server returned 0 bytes; recorded, will skip next run")
+        return
     sha = result["sha256"]
-    stats["downloaded"] += 1
+    stats.incr("downloaded")
 
     # --- versioning: keep both if content changed ------------------------- #
     if state.have_version(fid, sha):
@@ -754,13 +910,15 @@ def self_handle_file(cfg, client, state, stats, fmeta, ev, dest_dir,
         result["tmp_path"].unlink(missing_ok=True)
         state.touch_seen(fid, sha)
         state.upsert_vendor_meta(fid, size, modified)
-        stats["skipped"] += 1
+        stats.incr("skipped")
         return
 
     ext = detect_extension(result["file_name_hint"], result["content_type"],
-                           result["head"])
+                           result["head"], file_url=fmeta.get("file_url"))
     raw_name = fmeta.get("file_name") or fmeta.get("file_type") or "file"
-    fname_slug = slugify(Path(raw_name).stem or raw_name)  # drop any extension first
+    name_ext = _ext_from_path(raw_name)               # only a *real* extension, not "5-18.2026"
+    name_stem = raw_name[:-len(name_ext)] if name_ext else raw_name
+    fname_slug = slugify(name_stem or raw_name)
     ftype_slug = slugify(fmeta.get("file_type") or "file")
     final_name = f"{ftype_slug}__f{fid}__{fname_slug}__{sha[:10]}{ext}"
     final_path = dest_dir / final_name
@@ -775,7 +933,7 @@ def self_handle_file(cfg, client, state, stats, fmeta, ev, dest_dir,
         content_type=result["content_type"], source_url=url,
         first_seen=now_iso(), last_seen=now_iso())
     state.upsert_vendor_meta(fid, size, modified)
-    stats["new_versions"] += 1
+    stats.incr("new_versions")
     print(f"[NEW] {rel}")
 
 
@@ -806,6 +964,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--recheck", action="store_true",
                    help="Re-download/verify files we already have")
     p.add_argument("--max-pages", type=int, help="Limit event pages (for testing)")
+    p.add_argument("--workers", type=int,
+                   help="Parallel file downloads (default 1; pair with a rotating proxy)")
 
     sub = p.add_subparsers(dest="command", required=True)
     sub.add_parser("discover", help="Probe API, print schema, build category map")
@@ -822,6 +982,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         "proxies": args.proxies,
         "recheck": True if args.recheck else None,
         "max_pages": args.max_pages,
+        "workers": args.workers,
     }
     overrides = {k: v for k, v in overrides.items() if v is not None}
     cfg = load_config(args.config, overrides)

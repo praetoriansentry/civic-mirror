@@ -10,6 +10,14 @@ assert cm.detect_extension("agenda.PDF", None, b"") == ".pdf"
 assert cm.detect_extension(None, "application/pdf", b"%PDF-1.7") == ".pdf"
 assert cm.detect_extension(None, None, b"%PDF-aaa") == ".pdf"
 assert cm.detect_extension(None, None, b"junk") == ".bin"
+# A meeting title ending in a date must NOT become an extension; the stored-object
+# URL is authoritative and the bogus ".2026"/".26" name suffix is ignored.
+assert cm.detect_extension("PCAC Agenda Packet 5-18.2026", None, b"junk") == ".bin"
+assert cm.detect_extension("Agenda 5-18.2026", None, b"",
+                           file_url="stream/BROOKLINEMA/9e5e4cf0.pdf") == ".pdf"
+assert cm.detect_extension("Agenda 6-3.26", "application/pdf", b"") == ".pdf"
+assert cm.detect_extension(None, None, b"junk",
+                           file_url="x/y.docx?token=abc") == ".docx"
 assert cm.coerce_name({"name":"Select Board"}) == "Select Board"
 assert cm.coerce_id({"id": 12}) == 12
 print("helpers OK")
@@ -23,7 +31,8 @@ raw = {
   "categoryId": 12, "categoryName": "Select Board",
   "publishedFiles": [
      {"fileId": 27407, "name": "Agenda.pdf", "type": "Agenda", "fileSize": 184213,
-      "lastModified": "2025-12-20T10:00:00Z"},
+      "lastModified": "2025-12-20T10:00:00Z",
+      "url": "stream/BROOKLINEMA/9e5e4cf0-7436-4319-97d4-de86d84f75fd.pdf"},
      {"fileId": 27408, "name": "Packet.pdf", "type": "Agenda Packet"},
   ],
 }
@@ -32,6 +41,7 @@ assert ev["event_id"] == 14737
 assert ev["event_date"] == "2025-12-23"
 assert ev["category_id"] == 12 and ev["category_name"] == "Select Board"
 assert len(ev["files"]) == 2 and ev["files"][0]["file_id"] == 27407
+assert ev["files"][0]["file_url"].endswith("9e5e4cf0-7436-4319-97d4-de86d84f75fd.pdf")
 assert client.download_url(27407).endswith("GetMeetingFileStream(fileId=27407,plainText=false)")
 print("event_view OK")
 
@@ -86,7 +96,7 @@ state = cm.State(cfg.db_path)
 client = cm.CivicClerkClient(cfg, fetcher=None)
 
 def run_file(body, size, modified):
-    stats = dict(events_seen=0, files_seen=0, downloaded=0, new_versions=0, skipped=0, failed=0)
+    stats = cm.Stats()
     client.f = FakeFetcher(body)
     fmeta = {"file_id": 27407, "file_name": "Agenda.pdf", "file_type": "Agenda",
              "size": size, "modified": modified}
@@ -110,4 +120,62 @@ print("changed content -> second version stored OK")
 stored = sorted(p.name for p in (arch/"categories"/"select-board-12"/"2025-12-23__x__evt14737").glob("*.pdf"))
 assert len(stored)==2, stored
 print("both versions coexist:", stored)
+
+# 4d) zero-byte file: server returns 200 + empty body -> recorded unavailable, not failed,
+#     and skipped (no request) on the next run.
+earch = pathlib.Path(tempfile.mkdtemp())
+ecfg = cm.Config(portal="brooklinema", archive_root=earch)
+ecfg.state_dir.mkdir(parents=True, exist_ok=True)
+estate = cm.State(ecfg.db_path)
+eclient = cm.CivicClerkClient(ecfg, fetcher=FakeFetcher(b"", clen=0))
+efmeta = {"file_id": 99999, "file_name": "Gone.pdf", "file_type": "Agenda",
+          "file_url": "stream/T/gone.pdf", "size": None, "modified": None}
+eev = {"event_id": 1, "event_name": "M", "event_date": "2010-01-01",
+       "category_id": 26, "category_name": "Select Board"}
+edest = cm.event_dest_dir(ecfg, eev)
+s = cm.Stats()
+cm.self_handle_file(ecfg, eclient, estate, s, efmeta, eev, edest, 26, "select-board")
+assert s["empty"] == 1 and s["failed"] == 0 and s["downloaded"] == 0, s.snapshot()
+assert estate.unavailable_meta(99999) is not None, "empty file not recorded"
+# second run: must skip without issuing a request (swap in a fetcher that would explode)
+class BoomFetcher:
+    def request(self, *a, **k): raise AssertionError("should not re-download a known-empty file")
+eclient.f = BoomFetcher()
+s2 = cm.Stats()
+cm.self_handle_file(ecfg, eclient, estate, s2, efmeta, eev, edest, 26, "select-board")
+assert s2["skipped"] == 1 and s2["empty"] == 0, s2.snapshot()
+print("zero-byte file recorded + skipped on re-run OK")
+
+# 5) parallel path: many distinct files handled concurrently through the thread-safe
+#    Stats + State. Exercises locking, unique temp names, and correct counting.
+from concurrent.futures import ThreadPoolExecutor
+parch = pathlib.Path(tempfile.mkdtemp())
+pcfg = cm.Config(portal="brooklinema", archive_root=parch, workers=4)
+pcfg.state_dir.mkdir(parents=True, exist_ok=True)
+pstate = cm.State(pcfg.db_path)
+pclient = cm.CivicClerkClient(pcfg, fetcher=None)
+pstats = cm.Stats()
+N = 40
+def one(i):
+    # each thread gets its own fetcher so the fake bodies don't interleave
+    body_i = b"%PDF-1.7 file " + str(i).encode() + b" " * 20
+    pclient_local = cm.CivicClerkClient(pcfg, fetcher=FakeFetcher(body_i))
+    fmeta = {"file_id": 50000+i, "file_name": f"Doc{i}.pdf", "file_type": "Agenda",
+             "file_url": f"stream/T/{i}.pdf", "size": 100+i, "modified": "2026-01-01T00:00:00Z"}
+    ev = {"event_id": 900+i, "event_name": "M", "event_date": "2026-01-01",
+          "category_id": 7, "category_name": "Planning Board"}
+    dest = cm.event_dest_dir(pcfg, ev)
+    cm.handle_one_file(pcfg, pclient_local, pstate, pstats, fmeta, ev, dest)
+with ThreadPoolExecutor(max_workers=pcfg.workers) as pool:
+    list(pool.map(one, range(N)))
+snap = pstats.snapshot()
+assert snap["files_seen"] == N, snap
+assert snap["new_versions"] == N and snap["downloaded"] == N, snap
+assert snap["failed"] == 0, snap
+on_disk = list(parch.glob("categories/*/*/*.pdf"))
+assert len(on_disk) == N, (len(on_disk), N)
+# no leftover temp parts from concurrent writers
+assert not list(parch.glob("categories/*/*/.part-*")), "leftover temp files"
+print(f"parallel path: {N} files via {pcfg.workers} workers, all stored, stats consistent OK")
+
 print("\nALL SELFTESTS PASSED")

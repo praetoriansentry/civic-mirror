@@ -9,12 +9,13 @@ archive_root = "/srv/civic-mirror/brookline"   # where the mirror tree is writte
 # --- optional: API shape ----------------------------------------------------
 # api_base = "https://brooklinema.api.civicclerk.com"   # override if non-standard host
 download_param_plaintext = "false"      # "false" = original binary; "true" = extracted text
-expand_files = true                     # ask the API to embed each event's files ($expand)
+expand_files = false                    # CivicClerk inlines publishedFiles; $expand returns HTTP 400
 page_size    = 100                      # OData $top per page
 # max_pages  = 0                        # 0 = all; set small for a test run
+workers      = 1                        # parallel file downloads (1 = sequential); raise it when using a rotating proxy
 
 # --- optional: politeness / networking -------------------------------------
-min_request_interval = 1.0              # seconds between requests
+min_request_interval = 2.5              # seconds between requests, PER worker (CivicClerk 429s near ~1/s)
 jitter               = 0.4              # added random 0..jitter seconds
 timeout              = 60.0
 max_retries          = 5
