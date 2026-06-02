@@ -178,4 +178,40 @@ assert len(on_disk) == N, (len(on_disk), N)
 assert not list(parch.glob("categories/*/*/.part-*")), "leftover temp files"
 print(f"parallel path: {N} files via {pcfg.workers} workers, all stored, stats consistent OK")
 
+# 6) index/search pure helpers (no PyMuPDF / txtai needed — imports there are lazy)
+import civic_index as ci
+
+# 6a) name parsing on representative real names
+fn = ci.parse_file_name("agenda-packet__f27409__sb-12-23-25-packet-v2__5c14077e31.pdf")
+assert fn["file_type"] == "agenda-packet", fn
+assert fn["file_id"] == 27409, fn
+assert fn["title_slug"] == "sb-12-23-25-packet-v2", fn
+assert fn["sha10"] == "5c14077e31" and fn["ext"] == "pdf", fn
+ed = ci.parse_event_dir("2025-12-23__select-board-special-meeting__evt14737")
+assert ed["event_date"] == "2025-12-23", ed
+assert ed["event_slug"] == "select-board-special-meeting", ed
+assert ed["event_id"] == 14737, ed
+assert ci.title_from_slug("sb-12-23-25-packet") == "sb 12 23 25 packet"
+assert ci.doc_key(27409, "5c14077e31abc") == "27409:5c14077e31"
+print("index name-parsing OK")
+
+# 6b) chunking: bounded chunks, whitespace boundaries, empty -> none
+assert ci.chunk_text("") == [] and ci.chunk_text("   \n ") == []
+assert ci.chunk_text("short text") == ["short text"]
+big = " ".join(["word"] * 2000)            # ~10k chars
+parts = ci.chunk_text(big, max_chars=100)
+assert len(parts) > 1 and all(len(p) <= 100 for p in parts), (len(parts), max(map(len, parts)))
+assert "".join(p.replace(" ", "") for p in parts) == big.replace(" ", "")  # no chars lost
+print("index chunking OK")
+
+# 6c) snippet: centers on a hit, marks terms, bounded
+snip = ci.make_snippet("The Select Board approved the annual budget for snow removal.",
+                       "budget snow", width=40)
+assert "**budget**" in snip and "**snow**" in snip, snip
+assert len(snip) <= 40 + 8 + 2, snip   # width + markers + ellipses, roughly
+assert ci.make_snippet("", "x") == ""
+# no-hit query still returns a (truncated) snippet
+assert ci.make_snippet("alpha beta gamma", "zzz", width=8).startswith("alpha")
+print("index snippet OK")
+
 print("\nALL SELFTESTS PASSED")

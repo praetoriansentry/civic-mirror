@@ -1,0 +1,7 @@
+# Core mirror (civic_mirror.py) — the only hard dependency:
+requests>=2.28
+
+# Indexing & search stage (civic_index.py / civic_search.py) ONLY.
+# Not needed to run the downloader. Install when you want full-text search:
+txtai>=7.0
+pymupdf>=1.23

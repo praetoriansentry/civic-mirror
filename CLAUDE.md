@@ -12,6 +12,13 @@ without re-downloading). Keep that scope boundary in mind before adding features
 
 Nearly all logic lives in one file: `civic_mirror.py` (~840 lines, stdlib + `requests` only).
 
+Full-text **search/indexing is a separate post-download stage** (the scope boundary above):
+`civic_index.py` extracts text (PyMuPDF, text-only — no OCR) and builds a txtai **hybrid**
+index (semantic + BM25) at `<archive_root>/_state/txtai_index/`; `civic_search.py` queries it.
+Both reuse `civic_mirror.load_config`, read `state.sqlite` **read-only**, and depend on
+`txtai`+`pymupdf` (the core mirror stays stdlib+requests). Indexing is incremental/resumable
+and follows the same "one bad file never aborts the run" convention. See `requirements.txt`.
+
 ## Commands
 
 ```bash
@@ -28,6 +35,10 @@ python3 civic_mirror.py --config config.toml discover
 
 python3 civic_mirror.py --config config.toml list-categories   # review the category map
 python3 civic_mirror.py --config config.toml sync              # the main job: download new/changed files
+
+# Search stage (separate; needs `pip install txtai pymupdf`)
+python3 civic_index.py  --config config.toml --limit 50        # build/extend the txtai index (incremental)
+python3 civic_search.py --config config.toml "your query"      # query it (-n, --category, --since/--until, --json)
 
 # Useful flags
 --max-pages 1     # cap work for a cautious first run / testing

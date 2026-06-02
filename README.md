@@ -67,6 +67,35 @@ For a first cautious run, cap the work: `--max-pages 1`.
 The tree contains nothing but the original files plus `_state/`. Don't expose `_state/`
 publicly if you'd rather keep the DB private (see nginx snippet below).
 
+## Indexing & search (separate stage)
+
+Full-text search over the mirror is a **separate post-download stage** — it reads the tree
+(and `_state/state.sqlite`, read-only) and builds its own index, so it can be rebuilt any
+time without re-downloading. Two small scripts:
+
+```bash
+# Extra deps for this stage only (NOT needed for the downloader):
+pip install txtai pymupdf            # or: pip install -r requirements.txt
+
+# Build a hybrid (semantic + keyword/BM25) index over every PDF.
+# First run downloads a ~100MB sentence-transformer model (needs internet once).
+# Incremental + resumable: re-runs skip already-indexed files.
+python3 civic_index.py  --config config.toml --limit 50   # cautious smoke test first
+python3 civic_index.py  --config config.toml              # full build (hours for 25k PDFs)
+
+# Search it. Page-level hits collapse to one result per document.
+python3 civic_search.py --config config.toml "select board snow removal budget"
+python3 civic_search.py --config config.toml -n 20 --category select-board "warrant article"
+python3 civic_search.py --config config.toml --since 2024-01-01 --json "zoning" 
+```
+
+- The index lives at `<archive_root>/_state/txtai_index/` by default (override with
+  `--index-path`); like the rest of `_state/`, keep it private / don't serve it.
+- Text-only extraction: scanned/image-only PDFs yield no text and are counted as `empty`
+  (no OCR). One unreadable PDF never aborts a run — it's tallied as `failed` and skipped.
+- `civic_search.py` flags: `-n/--limit`, `--category <slug>` (see `list-categories`),
+  `--since`/`--until` (YYYY-MM-DD), `--json`.
+
 ## Serve it over HTTP
 
 Quick/dev:
